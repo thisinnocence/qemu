@@ -1,11 +1,14 @@
 #include "qemu/osdep.h"
 #include "qemu/typedefs.h"
 #include "qemu/units.h"
+#include "qemu/datadir.h"
+#include "qemu/error-report.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
 #include "qapi/error.h"
 #include "qobject/qlist.h"
+#include "hw/loader.h"
 #include "hw/qdev-properties.h"
 #include "hw/boards.h"
 #include "hw/arm/bsa.h"   // Common definitions for Arm Base System Architecture (BSA) platforms
@@ -20,10 +23,12 @@
 
 #define NUM_IRQS 256  // Number of external interrupt lines to configure the GIC with
 
-enum {VIRT_MEM, VIRT_UART, VIRT_GIC_DIST, VIRT_GIC_REDIST, VIRT_SEC,
-      VIRT_SMMU};
+enum {VIRT_FIRMWARE, VIRT_MEM, VIRT_UART, VIRT_GIC_DIST, VIRT_GIC_REDIST,
+      VIRT_SEC, VIRT_SMMU};
 
 static MemMapEntry memmap[] = {
+    /* 0x0 的 ROM 承载 -bios 镜像 */
+    [VIRT_FIRMWARE]   = { 0x00000000, 128 * KiB },
     [VIRT_MEM]        = { GiB, 4 * GiB},
     [VIRT_UART]       = { 0x09000000, 0x00001000 },
     [VIRT_GIC_DIST]   = { 0x08000000, 0x00010000 },
@@ -49,6 +54,7 @@ struct MiniVirtMachineState {
     DeviceState *gic;
     DeviceState *smmu;
     MemoryRegion ram;
+    MemoryRegion firmware;
     struct arm_boot_info bootinfo;
 };
 
@@ -92,6 +98,10 @@ static void create_cpu(MachineState *machine)
     assert(possible_cpus->len == max_cpus);
     for (int i = 0; i < possible_cpus->len; i++) {
         Object *cpuobj = object_new(possible_cpus->cpus[i].type);
+        /* mini-virt 不实现 EL3 firmware，固定从 EL2 启动以复用 TCG PSCI */
+        if (object_property_find(cpuobj, "has_el3")) {
+            object_property_set_bool(cpuobj, "has_el3", false, &error_fatal);
+        }
         object_property_set_int(cpuobj, "mp-affinity", possible_cpus->cpus[i].arch_id, NULL);
         CPUState *cs = CPU(cpuobj);
         cs->cpu_index = i;
@@ -104,6 +114,43 @@ static void create_ram(MiniVirtMachineState *vms, MemoryRegion *sysmem)
 {
     memory_region_init_ram(&vms->ram, NULL, "ram", memmap[VIRT_MEM].size, &error_fatal);
     memory_region_add_subregion(sysmem, memmap[VIRT_MEM].base, &vms->ram);
+}
+
+/* 在 reset vector 处映射只读 firmware ROM */
+static void create_firmware(MiniVirtMachineState *vms, MemoryRegion *sysmem)
+{
+    memory_region_init_rom(&vms->firmware, NULL, "mini-virt.firmware",
+                           vms->memmap[VIRT_FIRMWARE].size, &error_fatal);
+    memory_region_add_subregion(sysmem, vms->memmap[VIRT_FIRMWARE].base,
+                                &vms->firmware);
+}
+
+/* 只有传入 -bios/firmware 时才进入 firmware boot */
+static bool load_firmware(MiniVirtMachineState *vms)
+{
+    MachineState *ms = MACHINE(vms);
+    const char *bios_name = ms->firmware;
+    g_autofree char *filename = NULL;
+    ssize_t size;
+
+    if (!bios_name) {
+        return false;
+    }
+
+    filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, bios_name);
+    if (!filename) {
+        error_report("Could not find firmware image '%s'", bios_name);
+        exit(1);
+    }
+
+    /* 镜像在 reset 时自动写入 ROM */
+    size = load_image_mr(filename, &vms->firmware);
+    if (size < 0) {
+        error_report("Could not load firmware image '%s'", filename);
+        exit(1);
+    }
+
+    return true;
 }
 
 static void create_uart(const MiniVirtMachineState *vms, MemoryRegion *sysmem)
@@ -195,11 +242,14 @@ static void mach_virt_init(MachineState *machine)
     create_uart(vms, sysmem);
     create_smmu(vms);
     create_sec(vms);
+    create_firmware(vms, sysmem);
 
     vms->bootinfo.ram_size = machine->ram_size;
     vms->bootinfo.loader_start = vms->memmap[VIRT_MEM].base;
     vms->bootinfo.skip_dtb_autoload = true;
-    /* 复用 ARM boot helper 的 PSCI 仿真，CPU0 direct boot，其余 CPU 等待 CPU_ON. */
+    /* -bios 加载到 0x0 的 firmware ROM，CPU0 从 reset vector 开始执行 */
+    vms->bootinfo.firmware_loaded = load_firmware(vms);
+    /* 复用 ARM boot helper 的 PSCI 仿真，CPU0 启动后其余 CPU 等待 CPU_ON */
     vms->bootinfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
 
     arm_load_kernel(ARM_CPU(first_cpu), machine, &vms->bootinfo); // load kernel
